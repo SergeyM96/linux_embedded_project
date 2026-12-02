@@ -1,0 +1,145 @@
+"""Binary protocol for the Control and Serial Control channels.
+
+Frame: SOF(2) | CMD(1) | LEN(2) | PAYLOAD(LEN) | CRC(2), all big-endian.
+"""
+import struct
+
+# ============ Constants ============
+
+SOF = 0xAA55
+
+CMD_ALIVE = 0x01
+CMD_GET_SENSOR = 0x02
+CMD_SET_LIMITS = 0x03
+
+RESPONSE_FLAG = 0x80          # response CMD = request CMD | 0x80
+
+STATUS_OK = 0
+STATUS_UNKNOWN_CMD = 1
+STATUS_BAD_CRC = 2
+STATUS_BAD_PAYLOAD = 3
+STATUS_NO_SENSOR = 4
+STATUS_INTERNAL_ERROR = 5
+
+HEADER_SIZE = 5               # SOF + CMD + LEN
+CRC_SIZE = 2
+
+
+class ProtocolError(Exception):
+    """A malformed frame. .status holds the STATUS code to report back."""
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+# ============ CRC ============
+
+def crc16(data):
+    """CRC16-CCITT-FALSE: polynomial 0x1021, initial value 0xFFFF."""
+    crc = 0xFFFF
+    for byte in data:
+        crc ^= byte << 8
+        for _ in range(8):
+            if crc & 0x8000:
+                crc = (crc << 1) ^ 0x1021
+            else:
+                crc = crc << 1
+            crc &= 0xFFFF
+    return crc
+
+
+# ============ Build ============
+
+def build_frame(cmd, payload=b""):
+    """Wrap a payload in a full frame: SOF + CMD + LEN + PAYLOAD + CRC."""
+    body = struct.pack(">BH", cmd, len(payload)) + payload
+    crc = crc16(body)                 # CRC covers CMD+LEN+PAYLOAD, not the SOF
+    return struct.pack(">H", SOF) + body + struct.pack(">H", crc)
+
+
+# ---- Requests (client) ----
+
+def build_get_sensor_request(sensor):
+    """Get Sensor Value request: sensor uint8."""
+    return build_frame(CMD_GET_SENSOR, struct.pack(">B", sensor))
+
+
+def build_set_limits_request(sensor, lower, upper):
+    """Set Sensor Limits request: sensor uint8, lower int16, upper int16."""
+    return build_frame(CMD_SET_LIMITS, struct.pack(">Bhh", sensor, lower, upper))
+
+
+# ---- Responses (server) ----
+
+def build_response(cmd, status, data=b""):
+    """Response frame: CMD | 0x80, payload = STATUS + data."""
+    payload = struct.pack(">B", status) + data
+    return build_frame(cmd | RESPONSE_FLAG, payload)
+
+
+def build_get_sensor_response(sensor, value):
+    """Successful Get Sensor Value response: sensor uint8, value int16."""
+    data = struct.pack(">Bh", sensor, value)
+    return build_response(CMD_GET_SENSOR, STATUS_OK, data)
+
+
+# ============ Parse ============
+
+def parse_frame(frame):
+    """Validate one complete frame and return (cmd, payload).
+
+    Raises ProtocolError if the frame is malformed. The checks run in this
+    order on purpose: each one makes the next one safe to do.
+    """
+    if len(frame) < HEADER_SIZE + CRC_SIZE:
+        raise ProtocolError(STATUS_BAD_PAYLOAD, "frame too short")
+
+    sof, cmd, length = struct.unpack(">HBH", frame[:HEADER_SIZE])
+    if sof != SOF:
+        raise ProtocolError(STATUS_BAD_PAYLOAD, "bad SOF")
+
+    if len(frame) != HEADER_SIZE + length + CRC_SIZE:
+        raise ProtocolError(STATUS_BAD_PAYLOAD, "length mismatch")
+
+    payload = frame[HEADER_SIZE:HEADER_SIZE + length]
+
+    (received_crc,) = struct.unpack(">H", frame[-CRC_SIZE:])
+    if received_crc != crc16(frame[2:-CRC_SIZE]):   # skip SOF, like the sender did
+        raise ProtocolError(STATUS_BAD_CRC, "CRC mismatch")
+
+    return cmd, payload
+
+
+# ---- Payload parsers ----
+
+def parse_get_sensor_request(payload):
+    """Get Sensor Value request --> sensor."""
+    if len(payload) != struct.calcsize(">B"):
+        raise ProtocolError(STATUS_BAD_PAYLOAD, "Get Sensor needs 1 byte")
+    (sensor,) = struct.unpack(">B", payload)
+    return sensor
+
+
+# ============ Self-check ============
+
+if __name__ == "__main__":
+    print(hex(crc16(b"123456789")))                                   # 0x29b1
+    print(build_frame(CMD_ALIVE).hex(" "))                            # aa 55 01 00 00 fb ac
+    print(build_get_sensor_request(0).hex(" "))                       # aa 55 02 00 01 00 5a 99
+    print(build_set_limits_request(0, -50, 265).hex(" "))             # aa 55 03 00 05 00 ff ce 01 09 6e 07
+    print(build_response(CMD_ALIVE, STATUS_OK).hex(" "))              # aa 55 81 00 01 00 1c 7d
+    print(build_get_sensor_response(0, 265).hex(" "))                 # aa 55 82 00 04 00 00 01 09 11 ca
+    print(build_response(CMD_GET_SENSOR, STATUS_NO_SENSOR).hex(" "))  # aa 55 82 00 01 04 c7 25
+
+    # good frame -> (3, payload bytes)
+    print(parse_frame(build_set_limits_request(0, -50, 265)))
+
+    # corrupted frame: the CRC must catch it
+    bad = bytearray(build_get_sensor_request(0))
+    bad[5] = 1
+    try:
+        parse_frame(bytes(bad))
+    except ProtocolError as e:
+        print("rejected:", e, "status =", e.status)
+    else:
+        print("ERROR: corrupted frame was accepted!")
