@@ -113,11 +113,38 @@ def parse_frame(frame):
 # ---- Payload parsers ----
 
 def parse_get_sensor_request(payload):
-    """Get Sensor Value request --> sensor."""
+    """Get Sensor Value request -> sensor."""
     if len(payload) != struct.calcsize(">B"):
         raise ProtocolError(STATUS_BAD_PAYLOAD, "Get Sensor needs 1 byte")
     (sensor,) = struct.unpack(">B", payload)
     return sensor
+
+
+def parse_set_limits_request(payload):
+    """Set Sensor Limits request -> (sensor, lower, upper)."""
+    if len(payload) != struct.calcsize(">Bhh"):
+        raise ProtocolError(STATUS_BAD_PAYLOAD, "Set Limits needs 5 bytes")
+    sensor, lower, upper = struct.unpack(">Bhh", payload)
+    # lower > upper can never be a valid range, so it's rejected here as a bad
+    # payload. Whether the sensor exists is checked by the server (STATUS_NO_SENSOR).
+    if lower > upper:
+        raise ProtocolError(STATUS_BAD_PAYLOAD, "lower limit is above upper limit")
+    return sensor, lower, upper
+
+
+def parse_response(payload):
+    """Any response -> (status, data). data is whatever follows STATUS."""
+    if len(payload) < 1:
+        raise ProtocolError(STATUS_BAD_PAYLOAD, "response has no STATUS byte")
+    return payload[0], payload[1:]
+
+
+def parse_get_sensor_response(data):
+    """Get Sensor Value response data -> (sensor, value)."""
+    if len(data) != struct.calcsize(">Bh"):
+        raise ProtocolError(STATUS_BAD_PAYLOAD, "Get Sensor response needs 3 bytes")
+    sensor, value = struct.unpack(">Bh", data)
+    return sensor, value
 
 
 # ============ Self-check ============
@@ -143,3 +170,30 @@ if __name__ == "__main__":
         print("rejected:", e, "status =", e.status)
     else:
         print("ERROR: corrupted frame was accepted!")
+
+    # round trips: build --> parse --> the same values come back
+    cmd, payload = parse_frame(build_get_sensor_request(7))
+    print(parse_get_sensor_request(payload))                    # 7
+
+    cmd, payload = parse_frame(build_set_limits_request(0, -50, 265))
+    print(parse_set_limits_request(payload))                    # (0, -50, 265)
+
+    cmd, payload = parse_frame(build_get_sensor_response(0, 265))
+    status, data = parse_response(payload)
+    print(hex(cmd), status, parse_get_sensor_response(data))    # 0x82 0 (0, 265)
+
+    cmd, payload = parse_frame(build_response(CMD_GET_SENSOR, STATUS_NO_SENSOR))
+    print(hex(cmd), parse_response(payload))                    # 0x82 (4, b'')
+
+    # bad payloads must be rejected with STATUS_BAD_PAYLOAD (3)
+    for name, func, bad_payload in [
+        ("short Set Limits", parse_set_limits_request, b"\x00\x01"),
+        ("lower > upper", parse_set_limits_request, struct.pack(">Bhh", 0, 300, 100)),
+        ("empty response", parse_response, b""),
+    ]:
+        try:
+            func(bad_payload)
+        except ProtocolError as e:
+            print(f"rejected {name}: {e} (status = {e.status})")
+        else:
+            print(f"ERROR: {name} was accepted!")
