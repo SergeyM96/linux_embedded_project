@@ -23,6 +23,7 @@ STATUS_INTERNAL_ERROR = 5
 
 HEADER_SIZE = 5               # SOF + CMD + LEN
 CRC_SIZE = 2
+MAX_PAYLOAD = 1024            # our largest real payload is 5 bytes; anything huge is garbage
 
 
 class ProtocolError(Exception):
@@ -110,6 +111,44 @@ def parse_frame(frame):
     return cmd, payload
 
 
+# ---- Reading frames from a stream (TCP or serial) ----
+
+def socket_reader(sock):
+    """Return a read_exact(n) function for a socket: exactly n bytes, or ConnectionError."""
+    def read_exact(n):
+        buf = b""
+        while len(buf) < n:                  # recv may return fewer bytes than asked
+            chunk = sock.recv(n - len(buf))
+            if not chunk:                    # b"" = the other side closed the connection
+                raise ConnectionError("connection closed")
+            buf += chunk
+        return buf
+    return read_exact
+
+
+def read_frame(read_exact):
+    """Read one complete frame from a stream and return its bytes (not validated yet).
+
+    read_exact(n) must return exactly n bytes. Bytes before the SOF are skipped,
+    so the reader gets back in sync after garbage or a corrupted frame.
+    """
+    prev = None
+    while True:                              # hunt for AA 55
+        byte = read_exact(1)[0]
+        if prev == 0xAA and byte == 0x55:
+            break
+        prev = byte
+
+    cmd_len = read_exact(3)                  # CMD(1) + LEN(2)
+    _, length = struct.unpack(">BH", cmd_len)
+    if length > MAX_PAYLOAD:
+        # Without this, a garbage LEN like 0xFFFF would make us wait for 64 KB forever
+        raise ProtocolError(STATUS_BAD_PAYLOAD, f"LEN {length} is too large")
+
+    rest = read_exact(length + CRC_SIZE)     # PAYLOAD + CRC
+    return struct.pack(">H", SOF) + cmd_len + rest
+
+
 # ---- Payload parsers ----
 
 def parse_get_sensor_request(payload):
@@ -171,7 +210,7 @@ if __name__ == "__main__":
     else:
         print("ERROR: corrupted frame was accepted!")
 
-    # round trips: build --> parse --> the same values come back
+    # round trips: build -> parse -> the same values come back
     cmd, payload = parse_frame(build_get_sensor_request(7))
     print(parse_get_sensor_request(payload))                    # 7
 
@@ -197,3 +236,14 @@ if __name__ == "__main__":
             print(f"rejected {name}: {e} (status = {e.status})")
         else:
             print(f"ERROR: {name} was accepted!")
+
+    # read_frame: garbage before the SOF, then two frames back to back
+    import io
+    stream = io.BytesIO(b"\x13\x37\xaa" + build_get_sensor_request(0) + build_frame(CMD_ALIVE))
+    def read_exact(n):
+        chunk = stream.read(n)
+        if len(chunk) < n:
+            raise ConnectionError("stream ended")
+        return chunk
+    print(read_frame(read_exact).hex(" "))     # aa 55 02 00 01 00 5a 99
+    print(read_frame(read_exact).hex(" "))     # aa 55 01 00 00 fb ac
